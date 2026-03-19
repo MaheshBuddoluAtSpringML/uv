@@ -5808,6 +5808,7 @@ dependencies = [
 name = "uv-auth"
 version = "0.0.31"
 dependencies = [
+ "ambient-id",
  "anyhow",
  "arcstr",
  "astral-reqwest-middleware",

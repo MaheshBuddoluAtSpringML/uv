@@ -94,10 +94,12 @@ async fn credentials_for_url(
             .access_token(
                 client.for_host(pyx_store.api()).raw_client(),
                 DEFAULT_TOLERANCE_SECS,
+                pyx_store.workspace_for_url(url).as_deref(),
             )
             .await
             .context("Authentication failure")?
-            .context("No access token found")?;
+            .context("No access token found")?
+            .into_access_token();
         return Ok(Some(Credentials::bearer(token.into_bytes())));
     }
     let backend = AuthBackend::from_settings(preview).await?;

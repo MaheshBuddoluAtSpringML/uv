@@ -5,6 +5,7 @@ use http::{Extensions, StatusCode};
 use netrc::Netrc;
 use reqwest::{Request, Response};
 use reqwest_middleware::{ClientWithMiddleware, Error, Middleware, Next};
+use rustc_hash::FxHashMap;
 use tokio::sync::Mutex;
 use tracing::{debug, trace, warn};
 
@@ -15,7 +16,7 @@ use uv_warnings::owo_colors::OwoColorize;
 
 use crate::credentials::Authentication;
 use crate::providers::{GcsEndpointProvider, HuggingFaceProvider, S3EndpointProvider};
-use crate::pyx::{DEFAULT_TOLERANCE_SECS, PyxTokenStore};
+use crate::pyx::{DEFAULT_TOLERANCE_SECS, PyxAccessToken, PyxTokenStore};
 use crate::{
     AccessToken, CredentialsCache, KeyringProvider,
     cache::FetchUrl,
@@ -120,15 +121,6 @@ impl TextStoreMode {
     }
 }
 
-#[derive(Debug, Clone)]
-enum TokenState {
-    /// The token state has not yet been initialized from the store.
-    Uninitialized,
-    /// The token state has been initialized, and the store either returned tokens or `None` if
-    /// the user has not yet authenticated.
-    Initialized(Option<AccessToken>),
-}
-
 #[derive(Clone)]
 enum S3CredentialState {
     /// The S3 credential state has not yet been initialized.
@@ -145,6 +137,23 @@ enum GcsCredentialState {
     /// The GCS credential state has been initialized, with either a signer or `None` if
     /// no GCS endpoint is configured.
     Initialized(Option<Arc<Authentication>>),
+}
+
+/// Cached pyx authentication state for an [`AuthMiddleware`] instance.
+///
+/// Transitions from `Uninitialized` on the first request to either `Global` or `Workspace`
+/// depending on which credential type the store returns.
+enum PyxTokenState {
+    /// No fetch has been attempted yet.
+    Uninitialized,
+    /// The store returned a global credential (API key, OAuth token, or `PYX_AUTH_TOKEN`
+    /// env var) that applies to every workspace. A single access token (or `None` if the user
+    /// has no credentials) is cached here; we never perform more than one exchange.
+    Global(Option<AccessToken>),
+    /// The store returned Trusted Access tokens, which are minted per-workspace via an OIDC
+    /// exchange. Each entry is fetched and cached independently; a missing key means the token
+    /// has not yet been fetched for that workspace.
+    Workspace(FxHashMap<String, Option<AccessToken>>),
 }
 
 /// A middleware that adds basic authentication to requests.
@@ -166,8 +175,13 @@ pub struct AuthMiddleware {
     base_client: Option<ClientWithMiddleware>,
     /// The pyx token store to use for persistent credentials.
     pyx_token_store: Option<PyxTokenStore>,
-    /// Tokens to use for persistent credentials.
-    pyx_token_state: Mutex<TokenState>,
+    /// Cached pyx token state.
+    ///
+    /// Once initialized, the state is either `Global` — meaning an API key, OAuth token, or
+    /// `PYX_AUTH_TOKEN` env var applies to every workspace — or `Workspace`, meaning the store
+    /// is using Trusted Access tokens that are minted per-workspace and must be fetched and
+    /// cached independently.
+    pyx_token_state: Mutex<PyxTokenState>,
     /// Cached S3 credentials to avoid running the credential helper multiple times.
     s3_credential_state: Mutex<S3CredentialState>,
     /// Cached GCS credentials to avoid running the credential helper multiple times.
@@ -193,7 +207,7 @@ impl AuthMiddleware {
             only_authenticated: false,
             base_client: None,
             pyx_token_store: None,
-            pyx_token_state: Mutex::new(TokenState::Uninitialized),
+            pyx_token_state: Mutex::new(PyxTokenState::Uninitialized),
             s3_credential_state: Mutex::new(S3CredentialState::Uninitialized),
             gcs_credential_state: Mutex::new(GcsCredentialState::Uninitialized),
             preview: Preview::default(),
@@ -752,27 +766,91 @@ impl AuthMiddleware {
         if let Some(base_client) = self.base_client.as_ref() {
             if let Some(token_store) = self.pyx_token_store.as_ref() {
                 if token_store.is_known_url(url) {
-                    let mut token_state = self.pyx_token_state.lock().await;
+                    // Derive the workspace from the URL. All known pyx URL shapes — Simple API
+                    // (`/simple/{workspace}/{view}`) and CDN — encode the workspace name.
+                    let Some(workspace) = token_store.workspace_for_url(url) else {
+                        // URL is recognized as pyx but workspace isn't extractable (shouldn't
+                        // happen in practice); fall through to other auth methods.
+                        debug!("Could not extract workspace from pyx URL {url}");
+                        self.cache().fetches.done(key.clone(), None);
+                        return None;
+                    };
 
-                    // If the token store is uninitialized, initialize it.
-                    let token = match *token_state {
-                        TokenState::Uninitialized => {
-                            trace!("Initializing token store for {url}");
-                            let generated = match token_store
-                                .access_token(base_client, DEFAULT_TOLERANCE_SECS)
-                                .await
-                            {
-                                Ok(Some(token)) => Some(token),
-                                Ok(None) => None,
-                                Err(err) => {
-                                    warn!("Failed to generate access tokens: {err}");
-                                    None
-                                }
-                            };
-                            *token_state = TokenState::Initialized(generated.clone());
-                            generated
+                    // NOTE: new scope here to avoid holding the token state lock
+                    // for the entire function body.
+                    let token = {
+                        let mut token_state = self.pyx_token_state.lock().await;
+
+                        // Fast path: return a cached token without fetching.
+                        match &*token_state {
+                            PyxTokenState::Global(token) => {
+                                return {
+                                    let credentials = token.clone().map(|token| {
+                                        trace!("Using credentials from token store for {url}");
+                                        Arc::new(Authentication::from(Credentials::from(token)))
+                                    });
+                                    self.cache().fetches.done(key.clone(), credentials.clone());
+                                    credentials
+                                };
+                            }
+                            PyxTokenState::Workspace(map) if map.contains_key(&workspace) => {
+                                return {
+                                    let credentials =
+                                        map.get(&workspace).unwrap().clone().map(|token| {
+                                            trace!("Using credentials from token store for {url}");
+                                            Arc::new(Authentication::from(Credentials::from(token)))
+                                        });
+                                    self.cache().fetches.done(key.clone(), credentials.clone());
+                                    credentials
+                                };
+                            }
+                            _ => {}
                         }
-                        TokenState::Initialized(ref tokens) => tokens.clone(),
+
+                        trace!("Initializing token store for {url}");
+
+                        // Remember whether we're in Workspace mode before the async call,
+                        // so we know how to update the state afterward.
+                        let in_workspace_mode = matches!(*token_state, PyxTokenState::Workspace(_));
+
+                        let pyx_token = match token_store
+                            .access_token(
+                                base_client,
+                                DEFAULT_TOLERANCE_SECS,
+                                Some(workspace.as_str()),
+                            )
+                            .await
+                        {
+                            Ok(token) => token,
+                            Err(err) => {
+                                warn!("Failed to initialize token store: {err}");
+                                None
+                            }
+                        };
+
+                        // `Global` tokens (API key, OAuth, env var) apply to every workspace;
+                        // `Workspace` tokens (Trusted Access) are minted per-workspace.
+                        let (token, is_global) = match pyx_token {
+                            Some(PyxAccessToken::Global(token)) => (Some(token), true),
+                            Some(PyxAccessToken::Workspace(token)) => (Some(token), false),
+                            None => (None, true),
+                        };
+
+                        if in_workspace_mode {
+                            // Already in Workspace mode: fill in this new workspace's entry.
+                            if let PyxTokenState::Workspace(map) = &mut *token_state {
+                                map.insert(workspace.clone(), token.clone());
+                            }
+                        } else if is_global {
+                            *token_state = PyxTokenState::Global(token.clone());
+                        } else {
+                            // First Trusted Access token: switch to Workspace mode.
+                            let mut map = FxHashMap::default();
+                            map.insert(workspace, token.clone());
+                            *token_state = PyxTokenState::Workspace(map);
+                        }
+
+                        token
                     };
 
                     let credentials = token.map(|token| {
