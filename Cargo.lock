@@ -5827,6 +5827,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "temp-env",
  "tempfile",
  "test-log",
  "thiserror 2.0.18",
