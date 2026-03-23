@@ -6809,7 +6809,7 @@ fn run_centralized_env() -> Result<()> {
 
     ----- stderr -----
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
-    Creating virtual environment `project-[HASH]` in the centralized store
+    Creating virtual environment `project-py3.12-[HASH]` in the centralized store
     Resolved 1 package in [TIME]
     Checked in [TIME]
     ");
@@ -6819,7 +6819,7 @@ fn run_centralized_env() -> Result<()> {
     insta::with_settings!({ filters => context.filters() }, {
         insta::assert_snapshot!(
             link_target.portable_display().to_string(),
-            @"[CACHE_DIR]/environments-v2/project-[HASH]"
+            @"[CACHE_DIR]/environments-v2/project-py3.12-[HASH]"
         );
     });
 
