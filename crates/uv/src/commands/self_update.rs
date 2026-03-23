@@ -1,18 +1,36 @@
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::{Duration, SystemTimeError};
 
 use anyhow::{Context, Result};
-use axoupdater::{AxoUpdater, AxoupdateError, ReleaseSource, ReleaseSourceType, UpdateRequest};
+use axoupdater::{
+    AxoUpdater, AxoupdateError, ReleaseSource, ReleaseSourceType, UpdateRequest,
+    app_name_to_env_var,
+};
 use owo_colors::OwoColorize;
+use serde::Deserialize;
+use tempfile::TempDir;
+use thiserror::Error;
+use tokio::process::Command;
 use tracing::{debug, warn};
+use url::Url;
 use uv_bin_install::{Binary, find_matching_version};
-use uv_client::BaseClientBuilder;
+use uv_client::{BaseClientBuilder, RetriableError, WrappedReqwestError, fetch_with_url_fallback};
 use uv_fs::Simplified;
 use uv_pep440::{Version as Pep440Version, VersionSpecifier, VersionSpecifiers};
+use uv_redacted::DisplaySafeUrl;
 use uv_static::EnvVars;
 
 use crate::commands::ExitStatus;
 use crate::printer::Printer;
+
+const UV_GITHUB_RELEASES_DOWNLOAD_PREFIX: &str =
+    "https://github.com/astral-sh/uv/releases/download/";
+const UV_MIRROR_RELEASES_DOWNLOAD_PREFIX: &str =
+    "https://releases.astral.sh/github/uv/releases/download/";
+const AXOUPDATER_CONFIG_PATH: &str = "AXOUPDATER_CONFIG_PATH";
+const AXOUPDATER_CONFIG_WORKING_DIR: &str = "AXOUPDATER_CONFIG_WORKING_DIR";
 
 /// Attempt to update the uv binary.
 pub(crate) async fn self_update(
@@ -111,7 +129,7 @@ pub(crate) async fn self_update(
         debug!("Using official public self-update path");
 
         let retry_policy = client_builder.retry_policy();
-        let client = client_builder.retries(0).build();
+        let client = client_builder.clone().retries(0).build();
         let constraints = official_target_version_specifiers(version.as_deref())?;
 
         let resolved = find_matching_version(
@@ -160,9 +178,14 @@ pub(crate) async fn self_update(
             return Ok(ExitStatus::Success);
         }
 
-        updater
-            .configure_version_specifier(UpdateRequest::SpecificTag(resolved.version.to_string()));
-        return run_updater(updater, printer, token.is_some()).await;
+        return run_official_updater(
+            updater,
+            &current_version,
+            &resolved.version,
+            printer,
+            client_builder,
+        )
+        .await;
     }
 
     debug!("Using legacy self-update path");
@@ -206,7 +229,7 @@ pub(crate) async fn self_update(
         return Ok(ExitStatus::Success);
     }
 
-    run_updater(updater, printer, token.is_some()).await
+    run_legacy_updater(updater, printer, token.is_some()).await
 }
 
 /// Returns `true` if the `source` is the official GitHub repository for uv, or
@@ -281,7 +304,260 @@ fn is_update_needed(
     }
 }
 
-async fn run_updater(
+async fn run_official_updater(
+    updater: &AxoUpdater,
+    current_version: &Pep440Version,
+    target_version: &Pep440Version,
+    printer: Printer,
+    client_builder: BaseClientBuilder<'_>,
+) -> Result<ExitStatus> {
+    let installer_urls = official_installer_urls(target_version)?;
+    let temp_dir = TempDir::new()?;
+    let installer_path = temp_dir.path().join(official_installer_name());
+
+    // Intentionally do not use `--token` here: the default public path downloads the installer
+    // directly from the mirror, with a direct GitHub asset URL as the fallback.
+    download_installer_from_urls(&installer_urls, &installer_path, client_builder).await?;
+
+    let install_prefix = PathBuf::from(updater.install_prefix_root()?.as_str());
+    let modify_path = match load_receipt_modify_path("uv") {
+        Ok(modify_path) => modify_path,
+        Err(err) => {
+            debug!(
+                "Failed to determine whether the standalone install modified PATH, assuming it did: {err}"
+            );
+            true
+        }
+    };
+
+    execute_official_installer(&installer_path, &install_prefix, modify_path).await?;
+
+    let direction = if current_version > target_version {
+        "Downgraded"
+    } else {
+        "Upgraded"
+    };
+    writeln!(
+        printer.stderr(),
+        "{}",
+        format_args!(
+            "{}{} {direction} uv from {} to {}! {}",
+            "success".green().bold(),
+            ":".bold(),
+            format!("v{current_version}").bold().cyan(),
+            format!("v{target_version}").bold().cyan(),
+            format!("https://github.com/astral-sh/uv/releases/tag/{target_version}").cyan(),
+        )
+    )?;
+
+    Ok(ExitStatus::Success)
+}
+
+fn official_installer_name() -> &'static str {
+    if cfg!(windows) {
+        "uv-installer.ps1"
+    } else {
+        "uv-installer.sh"
+    }
+}
+
+fn official_installer_urls(version: &Pep440Version) -> Result<Vec<DisplaySafeUrl>> {
+    let installer_name = official_installer_name();
+    let mirror = format!("{UV_MIRROR_RELEASES_DOWNLOAD_PREFIX}{version}/{installer_name}");
+    let canonical = format!("{UV_GITHUB_RELEASES_DOWNLOAD_PREFIX}{version}/{installer_name}");
+
+    Ok(vec![
+        DisplaySafeUrl::parse(&mirror).with_context(|| format!("Failed to parse `{mirror}`"))?,
+        DisplaySafeUrl::parse(&canonical)
+            .with_context(|| format!("Failed to parse `{canonical}`"))?,
+    ])
+}
+
+async fn download_installer_from_urls(
+    urls: &[DisplaySafeUrl],
+    installer_path: &Path,
+    client_builder: BaseClientBuilder<'_>,
+) -> Result<(), InstallerDownloadError> {
+    let retry_policy = client_builder.retry_policy();
+    let client = client_builder.retries(0).build();
+
+    fetch_with_url_fallback(urls, retry_policy, "official uv installer", |url| async {
+        let response = client
+            .for_host(&url)
+            .get(Url::from(url.clone()))
+            .send()
+            .await
+            .map_err(|source| InstallerDownloadError::Download {
+                url: url.clone(),
+                source: source.into(),
+            })?;
+
+        let response =
+            response
+                .error_for_status()
+                .map_err(|source| InstallerDownloadError::Download {
+                    url: url.clone(),
+                    source: source.into(),
+                })?;
+
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|source| InstallerDownloadError::Download {
+                url,
+                source: source.into(),
+            })?;
+
+        fs_err::tokio::write(installer_path, &bytes)
+            .await
+            .map_err(|source| InstallerDownloadError::Write {
+                path: installer_path.to_path_buf(),
+                source,
+            })?;
+
+        Ok::<(), InstallerDownloadError>(())
+    })
+    .await?;
+
+    #[cfg(unix)]
+    {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+
+        fs_err::tokio::set_permissions(installer_path, Permissions::from_mode(0o744)).await?;
+    }
+
+    Ok(())
+}
+
+async fn execute_official_installer(
+    installer_path: &Path,
+    install_prefix: &Path,
+    modify_path: bool,
+) -> Result<(), AxoupdateError> {
+    let mut command = if cfg!(windows) {
+        let mut command = Command::new("powershell");
+        command.arg("-ExecutionPolicy").arg("ByPass");
+        command.arg(installer_path);
+        command
+    } else {
+        Command::new(installer_path)
+    };
+
+    let to_restore = if cfg!(windows) {
+        let old_path = std::env::current_exe()?;
+        let mut previous_path = old_path.as_os_str().to_os_string();
+        previous_path.push(".previous.exe");
+        let previous_path = PathBuf::from(previous_path);
+        fs_err::rename(&old_path, &previous_path)?;
+        Some((previous_path, old_path))
+    } else {
+        None
+    };
+
+    command.env_remove(EnvVars::PS_MODULE_PATH);
+    command.env("CARGO_DIST_FORCE_INSTALL_DIR", install_prefix);
+    command.env(EnvVars::UV_INSTALL_DIR, install_prefix);
+    if !modify_path {
+        let app_name_env_var = app_name_to_env_var("uv");
+        command.env(format!("{app_name_env_var}_NO_MODIFY_PATH"), "1");
+    }
+
+    let result = command.output().await;
+    let failed = result
+        .as_ref()
+        .map_or(true, |output| !output.status.success());
+
+    if let Some((previous_path, old_path)) = to_restore.as_ref() {
+        if failed {
+            fs_err::rename(previous_path, old_path)?;
+        } else {
+            #[cfg(windows)]
+            self_replace::self_delete_at(previous_path)
+                .map_err(|_| AxoupdateError::CleanupFailed {})?;
+        }
+    }
+
+    let output = result?;
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stdout =
+        (!output.stdout.is_empty()).then(|| String::from_utf8_lossy(&output.stdout).to_string());
+    let stderr =
+        (!output.stderr.is_empty()).then(|| String::from_utf8_lossy(&output.stderr).to_string());
+    Err(AxoupdateError::InstallFailed {
+        status: output.status.code(),
+        stdout,
+        stderr,
+    })
+}
+
+fn load_receipt_modify_path(app_name: &str) -> Result<bool> {
+    let Some(receipt_path) = find_receipt_path(app_name)? else {
+        anyhow::bail!("Failed to locate the standalone install receipt for `{app_name}`");
+    };
+
+    // Axoupdater does not expose `modify_path`, so we re-read the already-validated receipt.
+    let receipt = fs_err::read(&receipt_path).with_context(|| {
+        format!(
+            "Failed to read install receipt at `{}`",
+            receipt_path.display()
+        )
+    })?;
+    let receipt: StandaloneInstallReceipt =
+        serde_json::from_slice(&receipt).with_context(|| {
+            format!(
+                "Failed to parse install receipt at `{}`",
+                receipt_path.display()
+            )
+        })?;
+    Ok(receipt.modify_path)
+}
+
+fn find_receipt_path(app_name: &str) -> Result<Option<PathBuf>> {
+    for prefix in receipt_prefixes(app_name)? {
+        let receipt_path = prefix.join(format!("{app_name}-receipt.json"));
+        if receipt_path.exists() {
+            return Ok(Some(receipt_path));
+        }
+    }
+    Ok(None)
+}
+
+fn receipt_prefixes(app_name: &str) -> Result<Vec<PathBuf>> {
+    if std::env::var_os(AXOUPDATER_CONFIG_WORKING_DIR).is_some() {
+        return Ok(vec![std::env::current_dir()?]);
+    }
+
+    if let Some(path) = std::env::var_os(AXOUPDATER_CONFIG_PATH) {
+        return Ok(vec![PathBuf::from(path)]);
+    }
+
+    let mut prefixes = Vec::new();
+
+    if let Some(path) = std::env::var_os("XDG_CONFIG_HOME") {
+        let path = PathBuf::from(path).join(app_name);
+        if path.exists() {
+            prefixes.push(path);
+        }
+    }
+
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("LOCALAPPDATA") {
+        prefixes.push(PathBuf::from(path).join(app_name));
+    }
+
+    #[cfg(not(windows))]
+    if let Ok(path) = etcetera::home_dir() {
+        prefixes.push(path.join(".config").join(app_name));
+    }
+
+    Ok(prefixes)
+}
+
+async fn run_legacy_updater(
     updater: &mut AxoUpdater,
     printer: Printer,
     has_token: bool,
@@ -362,9 +638,170 @@ async fn run_updater(
     Ok(ExitStatus::Success)
 }
 
+#[derive(Debug, Deserialize)]
+struct StandaloneInstallReceipt {
+    #[serde(default = "default_modify_path")]
+    modify_path: bool,
+}
+
+const fn default_modify_path() -> bool {
+    true
+}
+
+#[derive(Debug, Error)]
+enum InstallerDownloadError {
+    #[error("Failed to download installer from: {url}")]
+    Download {
+        url: DisplaySafeUrl,
+        #[source]
+        source: WrappedReqwestError,
+    },
+
+    #[error("Failed to write installer to: {path}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error(
+        "Request failed after {retries} {subject} in {duration:.1}s",
+        subject = if *retries > 1 { "retries" } else { "retry" },
+        duration = duration.as_secs_f32()
+    )]
+    RetriedError {
+        #[source]
+        err: Box<Self>,
+        retries: u32,
+        duration: Duration,
+    },
+
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+
+    #[error(transparent)]
+    SystemTime(#[from] SystemTimeError),
+}
+
+impl RetriableError for InstallerDownloadError {
+    fn should_try_next_url(&self) -> bool {
+        match self {
+            Self::Download { source, .. } => should_try_next_installer_url(source),
+            Self::RetriedError { err, .. } => err.should_try_next_url(),
+            Self::Write { .. } | Self::Io(..) | Self::SystemTime(..) => false,
+        }
+    }
+
+    fn retries(&self) -> u32 {
+        if let Self::RetriedError { retries, .. } = self {
+            *retries
+        } else {
+            0
+        }
+    }
+
+    fn into_retried(self, retries: u32, duration: Duration) -> Self {
+        Self::RetriedError {
+            err: Box::new(self),
+            retries,
+            duration,
+        }
+    }
+}
+
+fn should_try_next_installer_url(error: &WrappedReqwestError) -> bool {
+    if let Some(error) = error.inner()
+        && (error.status().is_some()
+            || error.is_timeout()
+            || error.is_connect()
+            || error.is_request()
+            || error.is_body()
+            || error.is_decode())
+    {
+        return true;
+    }
+
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = source {
+        if let Some(io_error) = error.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_error.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        {
+            return true;
+        }
+        source = error.source();
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Sender};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
     use super::*;
+
+    fn spawn_http_server(
+        response: String,
+    ) -> (DisplaySafeUrl, Arc<AtomicUsize>, Sender<()>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_clone = Arc::clone(&requests);
+        let (shutdown_tx, shutdown_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            loop {
+                if shutdown_rx.try_recv().is_ok() {
+                    return;
+                }
+
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        requests_clone.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        stream.write_all(response.as_bytes()).unwrap();
+                        return;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("failed to accept connection: {err}"),
+                }
+            }
+        });
+        (
+            DisplaySafeUrl::parse(&format!("http://{addr}/uv-installer.sh")).unwrap(),
+            requests,
+            shutdown_tx,
+            handle,
+        )
+    }
+
+    fn installer_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn not_found_response() -> String {
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+    }
 
     #[test]
     fn test_is_official_public_uv_install() {
@@ -447,5 +884,121 @@ mod tests {
             &Pep440Version::new([1, 2, 3]),
             true,
         ));
+    }
+
+    #[test]
+    fn test_official_installer_urls() {
+        let urls = official_installer_urls(&Pep440Version::new([1, 2, 3]))
+            .unwrap()
+            .into_iter()
+            .map(|url| url.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            urls,
+            vec![
+                format!(
+                    "https://releases.astral.sh/github/uv/releases/download/1.2.3/{}",
+                    official_installer_name()
+                ),
+                format!(
+                    "https://github.com/astral-sh/uv/releases/download/1.2.3/{}",
+                    official_installer_name()
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_download_installer_falls_back_to_canonical_url() {
+        let (mirror_url, mirror_requests, mirror_shutdown, mirror_handle) =
+            spawn_http_server(not_found_response());
+        let (canonical_url, canonical_requests, canonical_shutdown, canonical_handle) =
+            spawn_http_server(installer_response("echo canonical installer\n"));
+        let temp_dir = TempDir::new().unwrap();
+        let installer_path = temp_dir.path().join("installer.sh");
+
+        download_installer_from_urls(
+            &[mirror_url, canonical_url],
+            &installer_path,
+            BaseClientBuilder::default(),
+        )
+        .await
+        .expect("404 from mirror should fall back to canonical installer URL");
+
+        let _ = mirror_shutdown.send(());
+        let _ = canonical_shutdown.send(());
+        mirror_handle.join().unwrap();
+        canonical_handle.join().unwrap();
+
+        assert_eq!(mirror_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(canonical_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fs_err::read_to_string(&installer_path).unwrap(),
+            "echo canonical installer\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_execute_official_installer_sets_install_env_vars() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let output_path = temp_dir.path().join("env.txt");
+        let installer_path = temp_dir.path().join("installer.sh");
+        let install_prefix = temp_dir.path().join("install-prefix");
+
+        fs_err::write(
+            &installer_path,
+            format!(
+                "#!/bin/sh\nset -eu\n{{\nprintf 'CARGO_DIST_FORCE_INSTALL_DIR=%s\\n' \"$CARGO_DIST_FORCE_INSTALL_DIR\"\nprintf 'UV_INSTALL_DIR=%s\\n' \"$UV_INSTALL_DIR\"\nprintf 'UV_NO_MODIFY_PATH=%s\\n' \"${{UV_NO_MODIFY_PATH-}}\"\n}} > \"{}\"\n",
+                output_path.display()
+            ),
+        )
+        .unwrap();
+        fs_err::set_permissions(&installer_path, std::fs::Permissions::from_mode(0o744)).unwrap();
+
+        execute_official_installer(&installer_path, &install_prefix, false)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fs_err::read_to_string(&output_path).unwrap(),
+            format!(
+                "CARGO_DIST_FORCE_INSTALL_DIR={}\nUV_INSTALL_DIR={}\nUV_NO_MODIFY_PATH=1\n",
+                install_prefix.display(),
+                install_prefix.display(),
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_execute_official_installer_preserves_modify_path_default() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let output_path = temp_dir.path().join("env.txt");
+        let installer_path = temp_dir.path().join("installer.sh");
+        let install_prefix = temp_dir.path().join("install-prefix");
+
+        fs_err::write(
+            &installer_path,
+            format!(
+                "#!/bin/sh\nset -eu\n{{\nprintf 'UV_NO_MODIFY_PATH=%s\\n' \"${{UV_NO_MODIFY_PATH-}}\"\n}} > \"{}\"\n",
+                output_path.display()
+            ),
+        )
+        .unwrap();
+        fs_err::set_permissions(&installer_path, std::fs::Permissions::from_mode(0o744)).unwrap();
+
+        execute_official_installer(&installer_path, &install_prefix, true)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fs_err::read_to_string(&output_path).unwrap(),
+            "UV_NO_MODIFY_PATH=\n"
+        );
     }
 }

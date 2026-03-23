@@ -64,6 +64,25 @@ fn test_self_update_offline_error() {
     ");
 }
 
+#[test]
+fn test_self_update_help() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    let output = context
+        .help()
+        .arg("self")
+        .arg("update")
+        .output()
+        .expect("`uv help self update` should succeed");
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("A GitHub token for authentication."));
+    assert!(stdout.contains("This is only required for GitHub API-backed self-update flows"));
+    assert!(stdout.contains("The default public self-update path uses the Astral"));
+    assert!(stdout.contains("mirror and does not require a token."));
+}
+
 #[tokio::test]
 async fn test_self_update_uses_legacy_path_with_ghe_override() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_filter((
