@@ -5994,10 +5994,14 @@ name = "uv-bench"
 version = "0.0.33"
 dependencies = [
  "anyhow",
+ "clap",
  "codspeed-criterion-compat",
  "jiff",
  "tokio",
+ "toml",
+ "uv",
  "uv-cache",
+ "uv-cli",
  "uv-client",
  "uv-configuration",
  "uv-dispatch",
