@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -9,7 +8,7 @@ use owo_colors::OwoColorize;
 use tracing::{debug, trace, warn};
 use uv_auth::CredentialsCache;
 use uv_cache::{Cache, CacheBucket};
-use uv_cache_key::cache_digest;
+use uv_cache_key::{cache_digest, cache_name};
 use uv_client::{BaseClientBuilder, FlatIndexClient, RegistryClientBuilder};
 use uv_configuration::{
     Concurrency, Constraints, DependencyGroupsWithDefaults, DryRun, ExtrasSpecification,
@@ -49,7 +48,7 @@ use uv_virtualenv::remove_virtualenv;
 use uv_warnings::{warn_user, warn_user_once};
 use uv_workspace::dependency_groups::DependencyGroupError;
 use uv_workspace::pyproject::{ExtraBuildDependency, PyProjectToml};
-use uv_workspace::{RequiresPythonSources, Workspace, WorkspaceCache};
+use uv_workspace::{InterpreterOrRequest, RequiresPythonSources, Workspace, WorkspaceCache};
 
 use crate::commands::pip::loggers::{InstallLogger, ResolveLogger};
 use crate::commands::pip::operations::{Changelog, Modifications};
@@ -661,7 +660,7 @@ impl ScriptInterpreter {
                         .path
                         .file_stem()
                         .and_then(|name| name.to_str())
-                        .and_then(cache_name)
+                        .and_then(|name| cache_name(name, None))
                     {
                         format!("{file_name}-{digest}")
                     } else {
@@ -978,10 +977,20 @@ impl ProjectInterpreter {
         )
         .await?;
 
-        // Read from the virtual environment first.
-        let root = workspace.venv(active);
+        let env_path = workspace.venv(
+            active,
+            InterpreterOrRequest::Request {
+                request: python_request.as_ref().unwrap_or(&PythonRequest::Default),
+                preference: python_preference,
+            },
+            cache,
+        );
+        let is_centralized = env_path.is_centralized();
+        let root = env_path.into_path_buf();
+
         match PythonEnvironment::from_root(&root, cache) {
             Ok(venv) => {
+                let venv = venv.with_centralized(is_centralized);
                 match environment_is_usable(
                     &venv,
                     EnvironmentKind::Project,
@@ -1410,6 +1419,7 @@ impl ProjectEnvironment {
         dry_run: DryRun,
         printer: Printer,
         preview: Preview,
+        warn_on_link_errors: bool,
     ) -> Result<Self, ProjectError> {
         // Lock the project environment to avoid synchronization issues.
         let _lock = ProjectInterpreter::lock(workspace)
@@ -1443,11 +1453,22 @@ impl ProjectEnvironment {
         .await?
         {
             // If we found an existing, compatible environment, use it.
-            ProjectInterpreter::Environment(environment) => Ok(Self::Existing(environment)),
+            ProjectInterpreter::Environment(environment) => {
+                if !dry_run.enabled() {
+                    environment.update_venv_link(workspace.install_path(), warn_on_link_errors);
+                }
+                Ok(Self::Existing(environment))
+            }
 
             // Otherwise, create a virtual environment with the discovered interpreter.
             ProjectInterpreter::Interpreter(interpreter) => {
-                let root = workspace.venv(active);
+                let env_path = workspace.venv(
+                    active,
+                    InterpreterOrRequest::Interpreter(&interpreter),
+                    cache,
+                );
+                let centralized = env_path.is_centralized();
+                let root = env_path.into_path_buf();
 
                 // Avoid removing things that are not virtual environments
                 let replace = match (root.try_exists(), root.join("pyvenv.cfg").try_exists()) {
@@ -1462,7 +1483,7 @@ impl ProjectEnvironment {
                             false
                         } else {
                             return Err(ProjectError::InvalidProjectEnvironmentDir(
-                                root,
+                                root.clone(),
                                 "it is not a compatible environment but cannot be recreated because it is not a virtual environment".to_string(),
                             ));
                         }
@@ -1470,7 +1491,7 @@ impl ProjectEnvironment {
                     // Similarly, if we can't _tell_ if it exists we should bail
                     (_, Err(err)) | (Err(err), _) => {
                         return Err(ProjectError::InvalidProjectEnvironmentDir(
-                            root,
+                            root.clone(),
                             format!(
                                 "it is not a compatible environment but cannot be recreated because uv cannot determine if it is a virtual environment: {err}"
                             ),
@@ -1511,6 +1532,7 @@ impl ProjectEnvironment {
                         false,
                         false,
                         upgradeable,
+                        false,
                     )?;
                     return Ok(if replace {
                         Self::WouldReplace(root, environment, temp_dir)
@@ -1535,11 +1557,22 @@ impl ProjectEnvironment {
                     }
                 }
 
-                writeln!(
-                    printer.stderr(),
-                    "Creating virtual environment at: {}",
-                    root.user_display().cyan()
-                )?;
+                if centralized {
+                    writeln!(
+                        printer.stderr(),
+                        "Creating virtual environment `{}` in the centralized store",
+                        root.file_name()
+                            .unwrap_or(root.as_os_str())
+                            .to_string_lossy()
+                            .cyan(),
+                    )?;
+                } else {
+                    writeln!(
+                        printer.stderr(),
+                        "Creating virtual environment at: {}",
+                        root.user_display().cyan()
+                    )?;
+                }
 
                 let environment = uv_virtualenv::create_venv(
                     &root,
@@ -1552,7 +1585,11 @@ impl ProjectEnvironment {
                     false,
                     false,
                     upgradeable,
-                )?;
+                    centralized,
+                )?
+                .with_centralized(centralized);
+
+                environment.update_venv_link(workspace.install_path(), warn_on_link_errors);
 
                 if replace {
                     Ok(Self::Replaced(environment))
@@ -1704,6 +1741,7 @@ impl ScriptEnvironment {
                         false,
                         false,
                         upgradeable,
+                        false,
                     )?;
                     return Ok(if root.exists() {
                         Self::WouldReplace(root, environment, temp_dir)
@@ -1745,6 +1783,7 @@ impl ScriptEnvironment {
                     false,
                     false,
                     upgradeable,
+                    false,
                 )?;
 
                 Ok(if replaced {
@@ -2965,43 +3004,6 @@ fn warn_on_requirements_txt_setting(spec: &RequirementsSpecification, settings: 
     }
 }
 
-/// Normalize a filename for use in a cache entry.
-///
-/// Replaces non-alphanumeric characters with dashes, and lowercases the filename.
-fn cache_name(name: &str) -> Option<Cow<'_, str>> {
-    if name.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
-        return if name.is_empty() {
-            None
-        } else {
-            Some(Cow::Borrowed(name))
-        };
-    }
-    let mut normalized = String::with_capacity(name.len());
-    let mut dash = false;
-    for char in name.bytes() {
-        match char {
-            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
-                dash = false;
-                normalized.push(char.to_ascii_lowercase() as char);
-            }
-            _ => {
-                if !dash {
-                    normalized.push('-');
-                    dash = true;
-                }
-            }
-        }
-    }
-    if normalized.ends_with('-') {
-        normalized.pop();
-    }
-    if normalized.is_empty() {
-        None
-    } else {
-        Some(Cow::Owned(normalized))
-    }
-}
-
 fn format_requires_python_sources(conflicts: &RequiresPythonSources) -> String {
     conflicts
         .iter()
@@ -3044,20 +3046,4 @@ fn format_optional_requires_python_sources(
     }
     // Otherwise don't elaborate
     String::new()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_cache_name() {
-        assert_eq!(cache_name("foo"), Some("foo".into()));
-        assert_eq!(cache_name("foo-bar"), Some("foo-bar".into()));
-        assert_eq!(cache_name("foo_bar"), Some("foo-bar".into()));
-        assert_eq!(cache_name("foo-bar_baz"), Some("foo-bar-baz".into()));
-        assert_eq!(cache_name("foo-bar_baz_"), Some("foo-bar-baz".into()));
-        assert_eq!(cache_name("foo-_bar_baz"), Some("foo-bar-baz".into()));
-        assert_eq!(cache_name("_+-_"), None);
-    }
 }

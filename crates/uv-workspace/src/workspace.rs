@@ -1,5 +1,6 @@
 //! Resolve the current [`ProjectWorkspace`] or [`Workspace`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -9,13 +10,21 @@ use itertools::Itertools;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, trace, warn};
 
+use uv_cache::{Cache, CacheBucket};
+use uv_cache_key::{cache_digest, cache_name};
+
 use uv_configuration::DependencyGroupsWithDefaults;
 use uv_distribution_types::{Index, Requirement, RequirementSource};
 use uv_fs::{CWD, Simplified};
 use uv_normalize::{DEV_DEPENDENCIES, GroupName, PackageName};
 use uv_pep440::VersionSpecifiers;
 use uv_pep508::{MarkerTree, VerbatimUrl};
+
+use uv_preview::PreviewFeature;
 use uv_pypi_types::{Conflicts, SupportedEnvironments, VerbatimParsedUrl};
+use uv_python::{
+    EnvironmentPreference, Interpreter, PythonInstallation, PythonPreference, PythonRequest,
+};
 use uv_static::EnvVars;
 use uv_warnings::warn_user_once;
 
@@ -23,6 +32,78 @@ use crate::dependency_groups::{DependencyGroupError, FlatDependencyGroup, FlatDe
 use crate::pyproject::{
     Project, PyProjectToml, PyprojectTomlError, Source, Sources, ToolUvSources, ToolUvWorkspace,
 };
+
+/// A concrete interpreter or a python version request
+#[derive(Debug, Clone, Copy)]
+pub enum InterpreterOrRequest<'a> {
+    Interpreter(&'a Interpreter),
+    Request {
+        request: &'a PythonRequest,
+        preference: PythonPreference,
+    },
+}
+
+/// The resolved path to a workspace's virtual environment.
+///
+/// Distinguishes between the default `.venv` path and an overridden path
+/// (from `UV_PROJECT_ENVIRONMENT` or `VIRTUAL_ENV` with `--active`).
+#[derive(Debug, Clone)]
+pub enum ProjectEnvironmentPath {
+    /// The default `.venv` path in the project directory.
+    Default(PathBuf),
+    /// An overridden path from `UV_PROJECT_ENVIRONMENT`.
+    Override(PathBuf),
+    /// The active virtual environment from `VIRTUAL_ENV` (via `--active`).
+    Active(PathBuf),
+    /// An environment in the cache.
+    Centralized(PathBuf),
+}
+
+impl ProjectEnvironmentPath {
+    /// Returns the path.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Default(path)
+            | Self::Override(path)
+            | Self::Active(path)
+            | Self::Centralized(path) => path,
+        }
+    }
+
+    /// Returns `true` if this is the default `.venv` path.
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Default(_))
+    }
+
+    /// Returns `true` if this is a centralized environment.
+    pub fn is_centralized(&self) -> bool {
+        matches!(self, Self::Centralized(_))
+    }
+
+    /// Consumes self and returns the inner `PathBuf`.
+    pub fn into_path_buf(self) -> PathBuf {
+        match self {
+            Self::Default(path)
+            | Self::Override(path)
+            | Self::Active(path)
+            | Self::Centralized(path) => path,
+        }
+    }
+}
+
+impl std::ops::Deref for ProjectEnvironmentPath {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        self.path()
+    }
+}
+
+impl AsRef<Path> for ProjectEnvironmentPath {
+    fn as_ref(&self) -> &Path {
+        self.path()
+    }
+}
 
 type WorkspaceMembers = Arc<BTreeMap<PackageName, WorkspaceMember>>;
 
@@ -705,9 +786,16 @@ impl Workspace {
     /// If `active` is `true`, the `VIRTUAL_ENV` variable will be preferred. If it is `false`, any
     /// warnings about mismatch between the active environment and the project environment will be
     /// silenced.
-    pub fn venv(&self, active: Option<bool>) -> PathBuf {
+    pub fn venv(
+        &self,
+        active: Option<bool>,
+        interp_or_req: InterpreterOrRequest<'_>,
+        cache: &Cache,
+    ) -> ProjectEnvironmentPath {
         /// Resolve the `UV_PROJECT_ENVIRONMENT` value, if any.
-        fn from_project_environment_variable(workspace: &Workspace) -> Option<PathBuf> {
+        fn from_project_environment_variable(
+            workspace: &Workspace,
+        ) -> Option<ProjectEnvironmentPath> {
             let value = std::env::var_os(EnvVars::UV_PROJECT_ENVIRONMENT)?;
 
             if value.is_empty() {
@@ -716,15 +804,17 @@ impl Workspace {
 
             let path = PathBuf::from(value);
             if path.is_absolute() {
-                return Some(path);
+                return Some(ProjectEnvironmentPath::Override(path));
             }
 
             // Resolve the path relative to the install path.
-            Some(workspace.install_path.join(path))
+            Some(ProjectEnvironmentPath::Override(
+                workspace.install_path.join(path),
+            ))
         }
 
         /// Resolve the `VIRTUAL_ENV` variable, if any.
-        fn from_virtual_env_variable() -> Option<PathBuf> {
+        fn from_virtual_env_variable() -> Option<ProjectEnvironmentPath> {
             let value = std::env::var_os(EnvVars::VIRTUAL_ENV)?;
 
             if value.is_empty() {
@@ -733,17 +823,54 @@ impl Workspace {
 
             let path = PathBuf::from(value);
             if path.is_absolute() {
-                return Some(path);
+                return Some(ProjectEnvironmentPath::Active(path));
             }
 
             // Resolve the path relative to current directory.
             // Note this differs from `UV_PROJECT_ENVIRONMENT`
-            Some(CWD.join(path))
+            Some(ProjectEnvironmentPath::Active(CWD.join(path)))
         }
 
-        // Determine the default value
+        fn from_cache(
+            default: &Path,
+            workspace: &Workspace,
+            interp_or_req: InterpreterOrRequest<'_>,
+            cache: &Cache,
+        ) -> Option<ProjectEnvironmentPath> {
+            if !uv_preview::is_enabled(PreviewFeature::CentralizedEnvs) {
+                return None;
+            }
+
+            // Check if the default path is already a normal directory containing a venv.
+            if uv_fs::is_virtualenv_base(default) && fs_err::read_link(default).is_err() {
+                return None;
+            }
+
+            let interpreter = match interp_or_req {
+                InterpreterOrRequest::Interpreter(interpreter) => Some(Cow::Borrowed(interpreter)),
+                InterpreterOrRequest::Request {
+                    request,
+                    preference,
+                } => PythonInstallation::find(
+                    request,
+                    EnvironmentPreference::OnlySystem,
+                    preference,
+                    None,
+                    cache,
+                    uv_preview::get(),
+                )
+                .map(PythonInstallation::into_interpreter)
+                .map(Cow::Owned)
+                .ok(),
+            }?;
+            Some(ProjectEnvironmentPath::Centralized(
+                centralized_environment_root(workspace, cache, &interpreter),
+            ))
+        }
+
+        // Determine the default value.
         let project_env = from_project_environment_variable(self)
-            .unwrap_or_else(|| self.install_path.join(".venv"));
+            .unwrap_or_else(|| ProjectEnvironmentPath::Default(self.install_path.join(".venv")));
 
         // Warn if it conflicts with `VIRTUAL_ENV`
         if let Some(from_virtual_env) = from_virtual_env_variable() {
@@ -776,7 +903,13 @@ impl Workspace {
             }
         }
 
-        project_env
+        if project_env.is_default()
+            && let Some(project_env) = from_cache(&project_env, self, interp_or_req, cache)
+        {
+            project_env
+        } else {
+            project_env
+        }
     }
 
     /// The members of the workspace.
@@ -1848,6 +1981,55 @@ impl VirtualProject {
     pub fn is_non_project(&self) -> bool {
         matches!(self, Self::NonProject(_))
     }
+}
+
+/// Compute the centralized environment root for a project.
+///
+/// The environment is stored in the [`Environments`][`CacheBucket::Environments`] cache bucket,
+/// keyed by a human-readable project name and a hash of the project's install path, platform, and
+/// Python interpreter (to avoid collisions between projects with the same name, across different
+/// platforms sharing a cache, and across different Python versions).
+///
+/// For example: `~/.cache/uv/environments-v2/my-project-a1b2c3d4/`
+///
+/// The hash includes the interpreter's marker environment (`platform_system`, `platform_machine`,
+/// `implementation_name`, and `python_version`) as well as the current platform's OS,
+/// architecture, and libc.
+fn centralized_environment_root(
+    workspace: &Workspace,
+    cache: &Cache,
+    interpreter: &uv_python::Interpreter,
+) -> PathBuf {
+    let digest = cache_digest(&(
+        workspace.install_path(),
+        interpreter.markers().platform_system(),
+        interpreter.markers().platform_machine(),
+        interpreter.markers().implementation_name(),
+        interpreter.python_version(),
+    ));
+    let name = workspace
+        .pyproject_toml()
+        .project
+        .as_ref()
+        .and_then(|p| cache_name(p.name.as_ref(), Some(100)))
+        .or_else(|| {
+            workspace
+                .install_path()
+                .file_name()
+                .and_then(|f| f.to_str())
+                .and_then(|name| cache_name(name, Some(100)))
+        });
+    let python_version = interpreter.python_minor_version();
+    let entry = if let Some(name) = name {
+        format!("{name}-py{python_version}-{digest}")
+    } else {
+        // Can only occur if the project has no name (virtual workspace) and the
+        // directory name doesn't contain any ascii alphanumeric characters.
+        format!("py{python_version}-{digest}")
+    };
+    cache
+        .shard(CacheBucket::Environments, entry)
+        .into_path_buf()
 }
 
 #[cfg(test)]

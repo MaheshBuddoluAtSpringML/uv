@@ -500,6 +500,7 @@ hint: If you are running a script with `{}` in the shebang, you may need to incl
                     false,
                     false,
                     false,
+                    false,
                 )?;
 
                 Some(environment.into_interpreter())
@@ -703,6 +704,7 @@ hint: If you are running a script with `{}` in the shebang, you may need to incl
                     false,
                     false,
                     false,
+                    false,
                 )?
             } else {
                 // If we're not isolating the environment, reuse the base environment for the
@@ -722,6 +724,7 @@ hint: If you are running a script with `{}` in the shebang, you may need to incl
                     DryRun::Disabled,
                     printer,
                     preview,
+                    false,
                 )
                 .await?
                 .into_environment()?
@@ -939,6 +942,7 @@ hint: If you are running a script with `{}` in the shebang, you may need to incl
                     false,
                     false,
                     false,
+                    false,
                 )?;
                 venv.into_interpreter()
             } else {
@@ -1064,6 +1068,7 @@ hint: If you are running a script with `{}` in the shebang, you may need to incl
                 uv_virtualenv::OnExisting::Remove(
                     uv_virtualenv::RemovalReason::TemporaryEnvironment,
                 ),
+                false,
                 false,
                 false,
                 false,
