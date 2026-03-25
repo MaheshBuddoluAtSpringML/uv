@@ -12,8 +12,12 @@ use uv_pypi_types::{HashDigest, Yanked};
 
 use crate::{
     File, InstalledDist, KnownPlatform, RegistryBuiltDist, RegistryBuiltWheel, RegistrySourceDist,
-    ResolvedDistRef,
+    RequiresPython, ResolvedDistRef,
 };
+
+/// An index into the wheels list within a [`PrioritizedDist`].
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct WheelIndex(usize);
 
 /// A collection of distributions that have been filtered by relevance.
 #[derive(Debug, Default, Clone)]
@@ -26,7 +30,7 @@ struct PrioritizedDistInner {
     source: Option<(RegistrySourceDist, SourceDistCompatibility)>,
     /// The highest-priority wheel index. When present, it is
     /// guaranteed to be a valid index into `wheels`.
-    best_wheel_index: Option<usize>,
+    best_wheel_index: Option<WheelIndex>,
     /// The set of all wheels associated with this distribution.
     wheels: Vec<(RegistryBuiltWheel, WheelCompatibility)>,
     /// The hashes for each distribution.
@@ -61,8 +65,8 @@ pub enum CompatibleDist<'a> {
     },
     /// The distribution should be resolved and installed using a wheel distribution.
     CompatibleWheel {
-        /// The wheel that should be used.
-        wheel: &'a RegistryBuiltWheel,
+        /// The selected wheel index in the prioritized distribution.
+        wheel_index: WheelIndex,
         /// The platform priority associated with the wheel.
         priority: Option<TagPriority>,
         /// The prioritized distribution that the wheel came from.
@@ -73,8 +77,8 @@ pub enum CompatibleDist<'a> {
     IncompatibleWheel {
         /// The sdist to be used during installation.
         sdist: &'a RegistrySourceDist,
-        /// The wheel to be used during resolution.
-        wheel: &'a RegistryBuiltWheel,
+        /// The selected wheel index in the prioritized distribution.
+        wheel_index: WheelIndex,
         /// The prioritized distribution that the wheel and sdist came from.
         prioritized: &'a PrioritizedDist,
     },
@@ -86,7 +90,15 @@ impl CompatibleDist<'_> {
         match self {
             Self::InstalledDist(_) => None,
             Self::SourceDist { sdist, .. } => sdist.file.requires_python.as_ref(),
-            Self::CompatibleWheel { wheel, .. } => wheel.file.requires_python.as_ref(),
+            Self::CompatibleWheel {
+                wheel_index,
+                prioritized,
+                ..
+            } => prioritized
+                .wheel_by_index(*wheel_index)
+                .file
+                .requires_python
+                .as_ref(),
             Self::IncompatibleWheel { sdist, .. } => sdist.file.requires_python.as_ref(),
         }
     }
@@ -348,7 +360,7 @@ impl PrioritizedDist {
     ) -> Self {
         Self(Box::new(PrioritizedDistInner {
             markers: implied_markers(&dist.filename),
-            best_wheel_index: Some(0),
+            best_wheel_index: Some(WheelIndex(0)),
             wheels: vec![(dist, compatibility)],
             source: None,
             hashes,
@@ -390,10 +402,10 @@ impl PrioritizedDist {
         // Track the highest-priority wheel.
         if let Some((.., existing_compatibility)) = self.best_wheel() {
             if compatibility.is_more_compatible(existing_compatibility) {
-                self.0.best_wheel_index = Some(self.0.wheels.len());
+                self.0.best_wheel_index = Some(WheelIndex(self.0.wheels.len()));
             }
         } else {
-            self.0.best_wheel_index = Some(self.0.wheels.len());
+            self.0.best_wheel_index = Some(WheelIndex(self.0.wheels.len()));
         }
         self.0.wheels.push((dist, compatibility));
     }
@@ -425,13 +437,22 @@ impl PrioritizedDist {
 
     /// Return the highest-priority distribution for the package version, if any.
     pub fn get(&self) -> Option<CompatibleDist<'_>> {
-        let best_wheel = self.0.best_wheel_index.map(|i| &self.0.wheels[i]);
+        self.get_python_compatible(None)
+    }
+
+    /// Return the highest-priority distribution for the package version, if any, while applying
+    /// the given Python requirement to wheel tags.
+    pub fn get_python_compatible(
+        &self,
+        requires_python: Option<&RequiresPython>,
+    ) -> Option<CompatibleDist<'_>> {
+        let best_wheel = self.best_wheel_for_python(requires_python);
         match (&best_wheel, &self.0.source) {
             // If both are compatible, break ties based on the hash outcome. For example, prefer a
             // source distribution with a matching hash over a wheel with a mismatched hash. When
             // the outcomes are equivalent (e.g., both have a matching hash), prefer the wheel.
             (
-                Some((wheel, WheelCompatibility::Compatible(wheel_hash, tag_priority, ..))),
+                Some((wheel_index, WheelCompatibility::Compatible(wheel_hash, tag_priority, ..))),
                 Some((sdist, SourceDistCompatibility::Compatible(sdist_hash))),
             ) => {
                 if sdist_hash > wheel_hash {
@@ -441,16 +462,16 @@ impl PrioritizedDist {
                     })
                 } else {
                     Some(CompatibleDist::CompatibleWheel {
-                        wheel,
+                        wheel_index: *wheel_index,
                         priority: *tag_priority,
                         prioritized: self,
                     })
                 }
             }
             // Prefer the highest-priority, platform-compatible wheel.
-            (Some((wheel, WheelCompatibility::Compatible(_, tag_priority, ..))), _) => {
+            (Some((wheel_index, WheelCompatibility::Compatible(_, tag_priority, ..))), _) => {
                 Some(CompatibleDist::CompatibleWheel {
-                    wheel,
+                    wheel_index: *wheel_index,
                     priority: *tag_priority,
                     prioritized: self,
                 })
@@ -463,11 +484,11 @@ impl PrioritizedDist {
             // (If the incompatible wheel should actually be ignored entirely, fall through to
             // using the source distribution.)
             (
-                Some((wheel, compatibility @ WheelCompatibility::Incompatible(_))),
+                Some((wheel_index, compatibility @ WheelCompatibility::Incompatible(_))),
                 Some((sdist, SourceDistCompatibility::Compatible(_))),
             ) if !compatibility.is_excluded() => Some(CompatibleDist::IncompatibleWheel {
                 sdist,
-                wheel,
+                wheel_index: *wheel_index,
                 prioritized: self,
             }),
             // Otherwise, if we have a source distribution, return it.
@@ -478,6 +499,23 @@ impl PrioritizedDist {
                 })
             }
             _ => None,
+        }
+    }
+
+    /// Return the highest-priority incompatibility for the package version while applying the
+    /// given Python requirement to wheel tags.
+    pub fn incompatible_dist_for_python(
+        &self,
+        requires_python: Option<&RequiresPython>,
+    ) -> IncompatibleDist {
+        if let Some(incompatibility) = self.incompatible_source() {
+            IncompatibleDist::Source(incompatibility.clone())
+        } else if let Some((_, WheelCompatibility::Incompatible(incompatibility))) =
+            self.best_wheel_for_python(requires_python)
+        {
+            IncompatibleDist::Wheel(incompatibility)
+        } else {
+            IncompatibleDist::Unavailable
         }
     }
 
@@ -496,7 +534,7 @@ impl PrioritizedDist {
     pub fn incompatible_wheel(&self) -> Option<&IncompatibleWheel> {
         self.0
             .best_wheel_index
-            .map(|i| &self.0.wheels[i])
+            .map(|i| &self.0.wheels[i.0])
             .and_then(|(_, compatibility)| match compatibility {
                 WheelCompatibility::Compatible(_, _, _) => None,
                 WheelCompatibility::Incompatible(incompatibility) => Some(incompatibility),
@@ -517,21 +555,28 @@ impl PrioritizedDist {
     /// If this prioritized dist has at least one wheel, then this creates
     /// a built distribution with the best wheel in this prioritized dist.
     pub fn built_dist(&self) -> Option<RegistryBuiltDist> {
-        let best_wheel_index = self.0.best_wheel_index?;
+        self.built_dist_for_index(self.0.best_wheel_index?)
+    }
+
+    /// If this prioritized dist has the given wheel index, then this creates a built distribution
+    /// with that wheel as the selected best wheel.
+    pub fn built_dist_for_index(&self, selected_index: WheelIndex) -> Option<RegistryBuiltDist> {
+        self.0.wheels.get(selected_index.0)?;
 
         // Remove any excluded wheels from the list of wheels, and adjust the wheel index to be
         // relative to the filtered list.
         let mut adjusted_wheels = Vec::with_capacity(self.0.wheels.len());
-        let mut adjusted_best_index = 0;
-        for (i, (wheel, compatibility)) in self.0.wheels.iter().enumerate() {
+        let mut adjusted_best_index = None;
+        for (index, (wheel, compatibility)) in self.0.wheels.iter().enumerate() {
             if compatibility.is_excluded() {
                 continue;
             }
-            if i == best_wheel_index {
-                adjusted_best_index = adjusted_wheels.len();
+            if index == selected_index.0 {
+                adjusted_best_index = Some(adjusted_wheels.len());
             }
             adjusted_wheels.push(wheel.clone());
         }
+        let adjusted_best_index = adjusted_best_index?;
 
         let sdist = self.0.source.as_ref().map(|(sdist, _)| sdist.clone());
         Some(RegistryBuiltDist {
@@ -566,7 +611,19 @@ impl PrioritizedDist {
     /// Returns the "best" wheel in this prioritized distribution, if one
     /// exists.
     pub fn best_wheel(&self) -> Option<&(RegistryBuiltWheel, WheelCompatibility)> {
-        self.0.best_wheel_index.map(|i| &self.0.wheels[i])
+        self.0.best_wheel_index.map(|i| &self.0.wheels[i.0])
+    }
+
+    /// Returns the minimum Python version supported by any compatible wheel in this distribution.
+    pub fn wheel_requires_python(&self) -> Option<RequiresPython> {
+        let lower = self
+            .0
+            .wheels
+            .iter()
+            .filter(|(_, compatibility)| compatibility.is_compatible())
+            .filter_map(|(wheel, _)| wheel_python_lower_bound(&wheel.filename))
+            .min()?;
+        Some(RequiresPython::greater_than_equal_version(&lower))
     }
 
     /// Returns an iterator of all wheels and the source distribution, if any.
@@ -619,6 +676,48 @@ impl PrioritizedDist {
             }
         })
     }
+
+    /// Return the wheel at the given index.
+    pub fn wheel_by_index(&self, index: WheelIndex) -> &RegistryBuiltWheel {
+        &self.0.wheels[index.0].0
+    }
+
+    /// Return the best wheel and its effective compatibility for the given Python requirement.
+    fn best_wheel_for_python(
+        &self,
+        requires_python: Option<&RequiresPython>,
+    ) -> Option<(WheelIndex, WheelCompatibility)> {
+        let best_index = match requires_python {
+            None => self.0.best_wheel_index,
+            Some(requires_python) => self.compute_best_wheel_index_for_python(requires_python),
+        }?;
+
+        let (wheel, compatibility) = &self.0.wheels[best_index.0];
+        Some((
+            best_index,
+            effective_wheel_compatibility(wheel, compatibility, requires_python),
+        ))
+    }
+
+    /// Compute the index of the most compatible wheel for the given Python requirement.
+    fn compute_best_wheel_index_for_python(
+        &self,
+        requires_python: &RequiresPython,
+    ) -> Option<WheelIndex> {
+        let mut best = None;
+
+        for (index, (wheel, compatibility)) in self.0.wheels.iter().enumerate() {
+            let compatibility =
+                effective_wheel_compatibility(wheel, compatibility, Some(requires_python));
+            if best.as_ref().is_none_or(|(_, best_compatibility)| {
+                compatibility.is_more_compatible(best_compatibility)
+            }) {
+                best = Some((index, compatibility));
+            }
+        }
+
+        best.map(|(index, _)| WheelIndex(index))
+    }
 }
 
 impl<'a> CompatibleDist<'a> {
@@ -630,11 +729,18 @@ impl<'a> CompatibleDist<'a> {
                 ResolvedDistRef::InstallableRegistrySourceDist { sdist, prioritized }
             }
             Self::CompatibleWheel {
-                wheel, prioritized, ..
-            } => ResolvedDistRef::InstallableRegistryBuiltDist { wheel, prioritized },
-            Self::IncompatibleWheel {
-                wheel, prioritized, ..
-            } => ResolvedDistRef::InstallableRegistryBuiltDist { wheel, prioritized },
+                wheel_index,
+                prioritized,
+                ..
+            }
+            | Self::IncompatibleWheel {
+                wheel_index,
+                prioritized,
+                ..
+            } => ResolvedDistRef::InstallableRegistryBuiltDist {
+                wheel_index: *wheel_index,
+                prioritized,
+            },
         }
     }
 
@@ -646,8 +752,13 @@ impl<'a> CompatibleDist<'a> {
                 ResolvedDistRef::InstallableRegistrySourceDist { sdist, prioritized }
             }
             Self::CompatibleWheel {
-                wheel, prioritized, ..
-            } => ResolvedDistRef::InstallableRegistryBuiltDist { wheel, prioritized },
+                wheel_index,
+                prioritized,
+                ..
+            } => ResolvedDistRef::InstallableRegistryBuiltDist {
+                wheel_index: *wheel_index,
+                prioritized,
+            },
             Self::IncompatibleWheel {
                 sdist, prioritized, ..
             } => ResolvedDistRef::InstallableRegistrySourceDist { sdist, prioritized },
@@ -658,10 +769,17 @@ impl<'a> CompatibleDist<'a> {
     /// wheel.
     pub fn wheel(&self) -> Option<&RegistryBuiltWheel> {
         match self {
-            Self::InstalledDist(_) => None,
-            Self::SourceDist { .. } => None,
-            Self::CompatibleWheel { wheel, .. } => Some(wheel),
-            Self::IncompatibleWheel { wheel, .. } => Some(wheel),
+            Self::InstalledDist(_) | Self::SourceDist { .. } => None,
+            Self::CompatibleWheel {
+                wheel_index,
+                prioritized,
+                ..
+            }
+            | Self::IncompatibleWheel {
+                wheel_index,
+                prioritized,
+                ..
+            } => Some(prioritized.wheel_by_index(*wheel_index)),
         }
     }
 }
@@ -1029,6 +1147,77 @@ fn implied_python_markers(filename: &WheelFilename) -> MarkerTree {
     }
 
     marker
+}
+
+/// Re-evaluate a wheel's compatibility after applying an additional Python requirement filter.
+fn effective_wheel_compatibility(
+    wheel: &RegistryBuiltWheel,
+    compatibility: &WheelCompatibility,
+    requires_python: Option<&RequiresPython>,
+) -> WheelCompatibility {
+    match compatibility {
+        WheelCompatibility::Compatible(_, _, _)
+            if requires_python.is_some_and(|requires_python| {
+                !requires_python.matches_wheel_tag(&wheel.filename)
+            }) =>
+        {
+            WheelCompatibility::Incompatible(IncompatibleWheel::Tag(
+                IncompatibleTag::AbiPythonVersion,
+            ))
+        }
+        _ => compatibility.clone(),
+    }
+}
+
+/// Return the lowest Python version implied by the wheel filename's Python tags.
+fn wheel_python_lower_bound(filename: &WheelFilename) -> Option<Version> {
+    let mut lower = None;
+
+    for python_tag in filename.python_tags() {
+        let candidate = match python_tag {
+            LanguageTag::None => return None,
+            LanguageTag::Python { major: 2, .. }
+            | LanguageTag::CPythonMajor { major: 2 }
+            | LanguageTag::CPython {
+                python_version: (2, ..),
+            }
+            | LanguageTag::PyPy {
+                python_version: (2, ..),
+            }
+            | LanguageTag::GraalPy {
+                python_version: (2, ..),
+            }
+            | LanguageTag::Pyston {
+                python_version: (2, ..),
+            } => continue,
+            LanguageTag::Python { major, minor: None } | LanguageTag::CPythonMajor { major } => {
+                Version::new([u64::from(*major)])
+            }
+            LanguageTag::Python {
+                major,
+                minor: Some(minor),
+            }
+            | LanguageTag::CPython {
+                python_version: (major, minor),
+            }
+            | LanguageTag::PyPy {
+                python_version: (major, minor),
+            }
+            | LanguageTag::GraalPy {
+                python_version: (major, minor),
+            }
+            | LanguageTag::Pyston {
+                python_version: (major, minor),
+            } => Version::new([u64::from(*major), u64::from(*minor)]),
+        };
+
+        lower = Some(match lower {
+            Some(existing) => std::cmp::min(existing, candidate),
+            None => candidate,
+        });
+    }
+
+    lower
 }
 
 #[cfg(test)]
